@@ -33,6 +33,8 @@ The workspace deployment uses four isolated services:
 
 The frozen runner refuses to start unless `FREQTRADE__DRY_RUN=true`, `V8_DYNAMIC_EXECUTION_POLICY=false`, and `MAX_LEVERAGE<=2`. Code candidates are reviewed through a PR; no process overwrites a running strategy or execution image.
 
+On a 16 GiB workstation, do not train this live shadow model concurrently with a rolling-OOS research container. `scripts/wait_and_start_workspace_shadow.ps1` waits until `git-trader-run-*` has been absent continuously for ten minutes, then starts the isolated paper services. The wait period never qualifies for the 30-day clock.
+
 Useful module entry points:
 
 ```bash
