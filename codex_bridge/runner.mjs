@@ -15,7 +15,13 @@ const worktree = path.join(output, "worktrees", candidateId);
 const manifestPath = path.join(output, `${candidateId}.json`);
 
 function git(args, cwd = repo) {
-  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  // The repository is checked out by Git for Windows (autocrlf=true) and then
+  // bind-mounted into this Linux container. Keep Git's normalization aligned
+  // with the host so CRLF working-tree files are not reported as 148 changes.
+  return execFileSync("git", ["-c", "core.autocrlf=true", ...args], {
+    cwd,
+    encoding: "utf8"
+  }).trim();
 }
 
 function writeManifest(update) {
