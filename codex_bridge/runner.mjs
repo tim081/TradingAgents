@@ -11,7 +11,7 @@ const dryRun = (process.env.CODEX_RESEARCH_DRY_RUN || "true").toLowerCase() === 
 const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
 const candidateId = `candidate-${stamp}`;
 const branch = `codex/research-${stamp}`;
-const worktree = path.join(output, "worktrees", candidateId);
+const candidateRepo = path.join(output, "candidates", candidateId);
 const manifestPath = path.join(output, `${candidateId}.json`);
 
 function git(args, cwd = repo) {
@@ -34,7 +34,7 @@ if (!fs.existsSync(path.join(repo, ".git"))) throw new Error("CODEX_RESEARCH_REP
 if (!fs.existsSync(requestPath)) throw new Error(`Missing research request: ${requestPath}`);
 const request = JSON.parse(fs.readFileSync(requestPath, "utf8"));
 const status = git(["status", "--porcelain"]);
-if (status) throw new Error("Base repository must be clean before creating a Codex worktree");
+if (status) throw new Error("Base repository must be clean before creating an isolated Codex clone");
 
 writeManifest({
   candidate_id: candidateId,
@@ -55,11 +55,12 @@ if (dryRun) {
 }
 if (!process.env.CODEX_API_KEY) throw new Error("CODEX_API_KEY is required when dry-run is false");
 
-fs.mkdirSync(path.dirname(worktree), { recursive: true });
-git(["worktree", "add", "-b", branch, worktree, baseRef]);
+fs.mkdirSync(path.dirname(candidateRepo), { recursive: true });
+git(["clone", "--no-hardlinks", "--branch", baseRef, repo, candidateRepo]);
+git(["checkout", "-b", branch], candidateRepo);
 const prompt = [
   "You are the coding specialist in a crypto strategy research pipeline.",
-  "Work only in this disposable Git worktree. Do not access exchange credentials, place orders, enable live trading, modify V8_DYNAMIC_EXECUTION_POLICY, weaken any risk gate, commit, push, or open a PR.",
+  "Work only in this disposable Git clone. Evidence under /workspace is read-only. Do not access exchange credentials, place orders, enable live trading, modify V8_DYNAMIC_EXECUTION_POLICY, weaken any risk gate, commit, push, or open a PR.",
   "Implement the smallest research-only change requested below. Preserve causality and available_at_utc semantics. Add focused tests.",
   "The candidate will be rejected unless fixed validation commands pass and a human later opens and approves a PR.",
   `RESEARCH_REQUEST_JSON=${JSON.stringify(request)}`
@@ -68,7 +69,7 @@ const prompt = [
 try {
   const codex = new Codex();
   const thread = codex.startThread({
-    workingDirectory: worktree,
+    workingDirectory: candidateRepo,
     sandboxMode: "workspace-write",
     approvalPolicy: "never",
     networkAccessEnabled: false,
@@ -83,13 +84,13 @@ try {
   const validation = [];
   for (const [command, args] of commands) {
     try {
-      const stdout = execFileSync(command, args, { cwd: worktree, encoding: "utf8", timeout: 300000 });
+      const stdout = execFileSync(command, args, { cwd: candidateRepo, encoding: "utf8", timeout: 300000 });
       validation.push({ command: [command, ...args], passed: true, output_tail: stdout.slice(-2000) });
     } catch (error) {
       validation.push({ command: [command, ...args], passed: false, output_tail: String(error.stdout || error.message).slice(-2000) });
     }
   }
-  const patchText = git(["diff", "--binary"], worktree);
+  const patchText = git(["diff", "--binary"], candidateRepo);
   const patchPath = path.join(output, `${candidateId}.patch`);
   fs.writeFileSync(patchPath, patchText, "utf8");
   const passed = validation.every((item) => item.passed) && patchText.length > 0;
