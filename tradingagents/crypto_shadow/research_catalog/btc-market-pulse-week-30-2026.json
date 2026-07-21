@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "source_id": "glassnode-btc-market-pulse-week-30-2026",
+  "provider": "Glassnode",
+  "title": "BTC Market Pulse: Week 30",
+  "source_url": "https://research.glassnode.com/btc-market-pulse-week-30-2026/",
+  "published_at_utc": "2026-07-20T13:05:49Z",
+  "available_at_utc": "2026-07-20T13:05:49Z",
+  "retrieved_at_utc": "2026-07-21T09:26:11Z",
+  "source_html_sha256": "3a7ac390b0bd8d3db341c3eaa3b7f43a1c41c1e413fe2931111ccdd9d6d86987",
+  "asset": "BTC",
+  "research_only": true,
+  "direct_execution_signal": false,
+  "summary": "Bitcoin was consolidating around USD 64.5K after rebounding from below USD 58K. Spot participation remained muted, derivatives positioning was stable, futures and options open interest had expanded, perpetual taker flow had shifted toward net buying, and long-side funding costs had eased. On-chain activity was stabilising while monthly realised cap contracted and US spot ETF flows recovered. The rising share of short-term, price-sensitive capital increased sensitivity to volatility and sell-side pressure.",
+  "structured_findings": {
+    "regime": "consolidation",
+    "reference_price_usd": 64500.0,
+    "spot_participation": "muted",
+    "futures_open_interest": "expanding",
+    "options_open_interest": "expanding",
+    "perpetual_taker_flow": "net_buying",
+    "long_side_funding_pressure": "easing",
+    "onchain_activity": "stabilising",
+    "monthly_realized_cap": "contracting",
+    "us_spot_etf_flows": "recovering",
+    "short_term_capital_share": "rising",
+    "primary_risk": "higher_volatility_sensitivity"
+  },
+  "causality_note": "This item may be used only for decisions whose as-of time is at or after available_at_utc. It must never be backfilled into earlier candles."
+}

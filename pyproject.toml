@@ -38,6 +38,11 @@ dev = [
     "ruff>=0.15",
     "pytest>=8.0",
     "pytest-subtests>=0.13",
+    "httpx>=0.28.0",
+]
+crypto-shadow = [
+    "fastapi>=0.116.0",
+    "uvicorn[standard]>=0.35.0",
 ]
 # Amazon Bedrock support (AWS SigV4 auth + boto3). Optional so the core install
 # stays lean: pip install "tradingagents[bedrock]".
@@ -53,6 +58,7 @@ include = ["tradingagents*", "cli*"]
 
 [tool.setuptools.package-data]
 cli = ["static/*"]
+"tradingagents.crypto_shadow.research_catalog" = ["*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
