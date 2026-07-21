@@ -175,8 +175,16 @@ class GateEvidence(StrictModel):
     max_drawdown_pct: float = Field(ge=0.0)
     expectancy: float
     session_profit_factors: dict[str, float]
+    session_trade_counts: dict[str, int] = Field(default_factory=dict)
+    session_expectancies: dict[str, float] = Field(default_factory=dict)
     failure_tests: dict[str, bool]
     shadow_days: int = Field(ge=0)
+    shadow_qualified_minutes: int = Field(default=0, ge=0)
+    shadow_required_minutes: int = Field(default=43_200, ge=1)
+    source_result_sha256: str | None = None
+    source_result_path: str | None = None
+    max_open_trades: int = Field(default=0, ge=0)
+    observed_max_concurrent_trades: int = Field(default=0, ge=0)
     pull_request_url: str | None = None
     human_approved: bool = False
 

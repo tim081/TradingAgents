@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
+from tradingagents.crypto_shadow.advisor import OfflineDeterministicAdvisor
 from tradingagents.crypto_shadow.arbiter import DeterministicArbiter
 from tradingagents.crypto_shadow.contracts import (
     Direction,
@@ -21,14 +23,17 @@ from tradingagents.crypto_shadow.data_sources import (
     BinanceLocalAdapter,
     GlassnodeClient,
     StaticResearchCatalog,
+    freqtrade_pair,
     scheduled_macro_blackout,
 )
+from tradingagents.crypto_shadow.evidence import evaluate_frozen_portfolio, sha256_file
+from tradingagents.crypto_shadow.fault_harness import run_fault_harness
 from tradingagents.crypto_shadow.gate_validator import validate_gate
 from tradingagents.crypto_shadow.security import (
     detect_prompt_injection,
     sanitize_untrusted_text,
 )
-
+from tradingagents.crypto_shadow.shadow_clock import analyze_shadow_coverage, append_heartbeat
 
 NOW = datetime(2026, 7, 21, 9, 0, tzinfo=timezone.utc)
 
@@ -125,12 +130,18 @@ def test_arbiter_can_only_authorize_shadow_policy_inside_baseline_cap():
     [
         (snapshot(market=market(orderbook_stale=True)), gemini(), "l2_stale"),
         (snapshot(market=market(funding_rate=0.001)), gemini(), "funding_extreme"),
-        (snapshot(), gemini(provider_status="provider_error:TimeoutError", veto=True), "gemini_unavailable"),
-        (snapshot(), gemini(prompt_injection_detected=True, veto=True), "prompt_injection_detected"),
         (
-            snapshot(
-                freqai=FreqAISignal(symbol="BTCUSDT", asof_utc=NOW)
-            ),
+            snapshot(),
+            gemini(provider_status="provider_error:TimeoutError", veto=True),
+            "gemini_unavailable",
+        ),
+        (
+            snapshot(),
+            gemini(prompt_injection_detected=True, veto=True),
+            "prompt_injection_detected",
+        ),
+        (
+            snapshot(freqai=FreqAISignal(symbol="BTCUSDT", asof_utc=NOW)),
             gemini(),
             "freqai_do_predict_false",
         ),
@@ -203,6 +214,8 @@ def passing_evidence(**updates) -> GateEvidence:
         "max_drawdown_pct": 1.0,
         "expectancy": 0.001,
         "session_profit_factors": {"asia": 1.0, "europe": 1.1, "us": 1.2},
+        "session_trade_counts": {"asia": 70, "europe": 60, "us": 70},
+        "session_expectancies": {"asia": 0.1, "europe": 0.1, "us": 0.1},
         "failure_tests": {
             "funding_extreme": True,
             "l2_stale": True,
@@ -211,6 +224,7 @@ def passing_evidence(**updates) -> GateEvidence:
             "prompt_injection": True,
         },
         "shadow_days": 30,
+        "shadow_qualified_minutes": 43_200,
         "pull_request_url": "https://github.com/example/repo/pull/1",
         "human_approved": True,
     }
@@ -226,3 +240,113 @@ def test_gate_requires_all_evidence_and_never_promotes_automatically():
     assert not failed.passed
     assert "minimum_200_trades" in failed.failures
     assert "profit_factor_at_least_1_50" in failed.failures
+
+
+def test_offline_advisor_is_zero_api_and_risk_only():
+    assessment = OfflineDeterministicAdvisor().assess(snapshot())
+    assert assessment.provider_status == "offline_deterministic:no_api_cost"
+    assert assessment.bias == Direction.LONG
+    policy = DeterministicArbiter().decide(snapshot(), assessment)
+    assert policy.allow_entry
+    assert policy.execution_authorized is False
+
+
+def test_fault_harness_covers_all_required_failures():
+    report = run_fault_harness(NOW)
+    assert report["all_passed"]
+    assert set(report["tests"]) == {
+        "funding_extreme",
+        "l2_stale",
+        "model_timeout",
+        "gemini_unavailable",
+        "prompt_injection",
+    }
+
+
+def test_shadow_clock_requires_real_elapsed_minutes_and_valid_hash_chain(tmp_path: Path):
+    path = tmp_path / "heartbeat.jsonl"
+    for offset in range(3):
+        append_heartbeat(
+            path,
+            {
+                "asof_utc": (NOW + timedelta(minutes=offset)).isoformat(),
+                "qualified": True,
+                "shadow_only": True,
+                "execution_authorized": False,
+            },
+        )
+    report = analyze_shadow_coverage(
+        path,
+        asof=NOW + timedelta(minutes=2),
+        required_minutes=2,
+    )
+    assert report["chain_valid"]
+    assert report["qualified_minutes"] == 3
+    assert report["elapsed_minutes"] == 2
+    assert report["passed"]
+
+
+def test_frozen_portfolio_is_recomputed_from_raw_multi_pair_trades(tmp_path: Path):
+    archive_path = tmp_path / "frozen.zip"
+    trades = []
+    inputs = [
+        ("ADA/USDT:USDT", "2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z", 1.0),
+        ("XRP/USDT:USDT", "2026-01-01T09:00:00Z", "2026-01-01T10:00:00Z", -0.4),
+        ("ADA/USDT:USDT", "2026-01-01T17:00:00Z", "2026-01-01T18:00:00Z", 1.5),
+    ]
+    for pair, opened, closed, profit in inputs:
+        trades.append(
+            {
+                "pair": pair,
+                "open_date": opened,
+                "close_date": closed,
+                "enter_tag": "test",
+                "amount": 1.0,
+                "open_rate": 100.0,
+                "close_rate": 101.0,
+                "stake_amount": 100.0,
+                "profit_abs": profit,
+                "fee_open": 0.0005,
+                "fee_close": 0.0005,
+                "funding_fees": 0.0,
+            }
+        )
+    result = {
+        "strategy": {
+            "InstitutionalFreqaiStrategy": {
+                "trades": trades,
+                "total_trades": len(trades),
+                "starting_balance": 10_000.0,
+            }
+        }
+    }
+    config = {
+        "trading_mode": "futures",
+        "max_open_trades": 2,
+        "freqai": {
+            "enabled": True,
+            "identifier": "test-oos",
+            "train_period_days": 60,
+            "backtest_period_days": 7,
+            "data_split_parameters": {"shuffle": False},
+        },
+    }
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("result.json", json.dumps(result))
+        archive.writestr("result_config.json", json.dumps(config))
+    digest = sha256_file(archive_path)
+    report = evaluate_frozen_portfolio(
+        archive_path,
+        strategy="InstitutionalFreqaiStrategy",
+        slippage_bps_per_fill=5.0,
+        expected_sha256=digest,
+        manifest_frozen=True,
+    )
+    assert report["frozen_rolling_oos"]
+    assert report["portfolio_replay"]["validated"]
+    assert report["cost_model"]["historical_funding_included"]
+    assert set(report["sessions"]) == {"asia", "europe", "us"}
+
+
+def test_freqtrade_perpetual_pair_mapping():
+    assert freqtrade_pair("BTCUSDT") == "BTC/USDT:USDT"

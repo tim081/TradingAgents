@@ -8,7 +8,6 @@ from pathlib import Path
 from .contracts import GateEvidence, GateReport
 from .data_sources import atomic_json
 
-
 REQUIRED_FAILURE_TESTS = (
     "funding_extreme",
     "l2_stale",
@@ -30,16 +29,26 @@ def validate_gate(evidence: GateEvidence) -> GateReport:
         "max_drawdown_at_most_1_pct": evidence.max_drawdown_pct <= 1.0,
         "positive_expectancy": evidence.expectancy > 0.0,
         "all_sessions_present": all(
-            session in evidence.session_profit_factors for session in REQUIRED_SESSIONS
+            session in evidence.session_profit_factors
+            and session in evidence.session_trade_counts
+            and session in evidence.session_expectancies
+            for session in REQUIRED_SESSIONS
+        ),
+        "minimum_20_trades_each_session": all(
+            evidence.session_trade_counts.get(session, 0) >= 20 for session in REQUIRED_SESSIONS
         ),
         "no_session_collapse": all(
             evidence.session_profit_factors.get(session, 0.0) >= 1.0
+            and evidence.session_expectancies.get(session, 0.0) > 0.0
             for session in REQUIRED_SESSIONS
         ),
         "all_failure_tests_passed": all(
             evidence.failure_tests.get(name, False) for name in REQUIRED_FAILURE_TESTS
         ),
-        "shadow_30_days": evidence.shadow_days >= 30,
+        "shadow_30_days": (
+            evidence.shadow_days >= 30
+            and evidence.shadow_qualified_minutes >= evidence.shadow_required_minutes
+        ),
         "pull_request_present": bool(evidence.pull_request_url),
         "human_approved": evidence.human_approved,
     }

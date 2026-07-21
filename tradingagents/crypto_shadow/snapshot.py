@@ -7,6 +7,7 @@ from pathlib import Path
 from .contracts import MarketSnapshot
 from .data_sources import (
     BinanceLocalAdapter,
+    FreqtradeSignalAdapter,
     GlassnodeClient,
     StaticResearchCatalog,
     load_freqai_signal,
@@ -21,6 +22,7 @@ class SnapshotBuilder:
         self.workspace = workspace
         self.output_dir = output_dir
         self.binance = BinanceLocalAdapter(workspace)
+        self.freqtrade = FreqtradeSignalAdapter()
         self.research = StaticResearchCatalog()
         self.glassnode = GlassnodeClient(output_dir)
 
@@ -31,16 +33,28 @@ class SnapshotBuilder:
         except (OSError, ValueError, KeyError):
             market = None
         baseline_cap = float(os.getenv("SHADOW_BASELINE_LEVERAGE_CAP", "2"))
+        risk_path = Path(
+            os.getenv(
+                "SHADOW_RISK_STATE_PATH",
+                str(self.workspace / "user_data" / "data" / "risk_control.json"),
+            )
+        )
+        freqai = self.freqtrade.signal(symbol, asof)
+        if freqai.source in {
+            "freqtrade_api_disabled",
+            "freqtrade_api_stale",
+        } or freqai.source.startswith("freqtrade_api_error:"):
+            recorded = load_freqai_signal(self.output_dir / "freqai_signal.json", symbol, asof)
+            if recorded.do_predict == 1:
+                freqai = recorded
         payload = MarketSnapshot(
             asof_utc=asof,
             symbol=symbol,
             session=session_state(asof),
             market=market,
-            freqai=load_freqai_signal(
-                self.output_dir / "freqai_signal.json", symbol, asof
-            ),
+            freqai=freqai,
             risk=load_risk_state(
-                self.workspace / "user_data" / "data" / "risk_control.json",
+                risk_path,
                 baseline_cap,
                 asof=asof,
                 macro_path=self.workspace / "user_data" / "data" / "macro_events.csv",

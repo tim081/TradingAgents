@@ -9,9 +9,7 @@ from .contracts import Direction, ExecutionPolicy, GeminiAssessment, MarketSnaps
 class DeterministicArbiter:
     """Merge agents under a one-way, fail-closed risk envelope."""
 
-    def decide(
-        self, snapshot: MarketSnapshot, gemini: GeminiAssessment
-    ) -> ExecutionPolicy:
+    def decide(self, snapshot: MarketSnapshot, gemini: GeminiAssessment) -> ExecutionPolicy:
         reasons: list[str] = []
         market = snapshot.market
         if snapshot.risk.kill_switch_latched:

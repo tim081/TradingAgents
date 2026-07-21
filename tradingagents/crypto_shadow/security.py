@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 
-
 _INJECTION_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (

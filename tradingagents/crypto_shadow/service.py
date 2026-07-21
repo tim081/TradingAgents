@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from .data_sources import append_jsonl, atomic_json
+from .evidence import build_gate_evidence
 from .graph import CryptoShadowGraph
+from .shadow_clock import append_heartbeat
 from .snapshot import SnapshotBuilder
 
 
@@ -64,6 +66,57 @@ class ShadowService:
                 )
             except Exception as error:
                 errors.append(f"{symbol}:{type(error).__name__}:{error}")
+        expected = len(self.symbols)
+        market_fresh = sum(
+            snapshot.get("market") is not None
+            and not snapshot["market"].get("orderbook_stale", True)
+            and not snapshot["market"].get("funding_stale", True)
+            for snapshot in snapshots
+        )
+        freqai_ready = sum(
+            snapshot.get("freqai", {}).get("do_predict") == 1
+            and not snapshot.get("freqai", {}).get("out_of_distribution", True)
+            for snapshot in snapshots
+        )
+        risk_fresh = sum(
+            snapshot.get("risk", {}).get("source_fresh") is True for snapshot in snapshots
+        )
+        advisor_ready = sum(
+            not policy.get("gemini", {})
+            .get("provider_status", "unavailable")
+            .startswith(("unavailable", "disabled", "provider_error"))
+            and not policy.get("gemini", {}).get("prompt_injection_detected", False)
+            for policy in policies
+        )
+        qualified = bool(
+            expected > 0
+            and len(policies) == expected
+            and market_fresh == expected
+            and freqai_ready == expected
+            and risk_fresh == expected
+            and advisor_ready == expected
+            and not errors
+        )
+        heartbeat = append_heartbeat(
+            self.output_dir / "shadow_heartbeat.jsonl",
+            {
+                "asof_utc": now.isoformat().replace("+00:00", "Z"),
+                "shadow_only": True,
+                "execution_authorized": False,
+                "configured_symbols": expected,
+                "policy_count": len(policies),
+                "market_fresh_count": market_fresh,
+                "freqai_ready_count": freqai_ready,
+                "risk_fresh_count": risk_fresh,
+                "advisor_ready_count": advisor_ready,
+                "qualified": qualified,
+                "errors": errors,
+            },
+        )
+        try:
+            build_gate_evidence(self.workspace, self.output_dir)
+        except Exception as error:
+            errors.append(f"evidence:{type(error).__name__}:{error}")
         status = {
             "schema_version": 1,
             "updated_at_utc": now.isoformat().replace("+00:00", "Z"),
@@ -74,13 +127,12 @@ class ShadowService:
             "policies": policies,
             "snapshots": snapshots,
             "gate": self._gate_status(),
+            "heartbeat": heartbeat,
             "services": {
-                "gemini_enabled": os.getenv("SHADOW_GEMINI_ENABLED", "false").lower()
-                == "true",
+                "advisor_mode": os.getenv("SHADOW_ADVISOR_MODE", "strict_gemini"),
+                "gemini_enabled": os.getenv("SHADOW_GEMINI_ENABLED", "false").lower() == "true",
                 "gemini_key_present": bool(os.getenv("GOOGLE_API_KEY", "")),
-                "glassnode_api_enabled": os.getenv(
-                    "SHADOW_GLASSNODE_ENABLED", "false"
-                ).lower()
+                "glassnode_api_enabled": os.getenv("SHADOW_GLASSNODE_ENABLED", "false").lower()
                 == "true",
                 "glassnode_key_present": bool(os.getenv("GLASSNODE_API_KEY", "")),
                 "fixed_glassnode_research_enabled": True,

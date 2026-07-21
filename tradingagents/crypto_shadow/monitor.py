@@ -3,16 +3,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse
 
 from .data_sources import StaticResearchCatalog
 from .service import ShadowService
-
 
 service = ShadowService()
 started_at = datetime.now(timezone.utc)
@@ -46,13 +45,11 @@ async def lifespan(app: FastAPI):
     finally:
         service.stop()
         task.cancel()
-        try:
+        with suppress(asyncio.CancelledError):
             await task
-        except asyncio.CancelledError:
-            pass
 
 
-app = FastAPI(title="Crypto Shadow Control Plane", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Crypto Shadow Control Plane", version="1.1.0", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -98,66 +95,58 @@ def gate():
     )
 
 
+@app.get("/api/evidence")
+def evidence():
+    return read_json(service.output_dir / "gate_evidence_detail.json", {})
+
+
+@app.get("/api/faults")
+def faults():
+    return read_json(service.output_dir / "fault_report.json", {})
+
+
+@app.get("/api/shadow")
+def shadow():
+    return read_json(service.output_dir / "shadow_coverage.json", {})
+
+
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
     return HTMLResponse(_DASHBOARD)
 
 
 _DASHBOARD = r"""<!doctype html>
-<html lang="zh-Hant">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Crypto Shadow Control Plane</title>
-  <style>
-    :root { color-scheme: dark; --bg:#07111d; --panel:#0d1b2a; --line:#24364a; --text:#edf5ff; --muted:#91a5bc; --good:#31d0aa; --warn:#f0b35a; --bad:#ff6b7a; --blue:#6aa9ff; }
-    * { box-sizing:border-box; } body { margin:0; font:14px/1.45 Inter,Segoe UI,sans-serif; background:radial-gradient(circle at 10% 0,#112a43 0,var(--bg) 42%); color:var(--text); }
-    main { max-width:1300px; margin:auto; padding:28px; } h1 { margin:0; font-size:28px; letter-spacing:-.02em; } h2 { font-size:16px; margin:0 0 14px; } .subtitle { color:var(--muted); margin:4px 0 24px; }
-    .banner { border:1px solid var(--warn); color:#ffe2b8; background:#30200f; border-radius:10px; padding:10px 14px; margin-bottom:18px; }
-    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; margin-bottom:16px; }
-    .card,.panel { background:rgba(13,27,42,.94); border:1px solid var(--line); border-radius:12px; padding:16px; box-shadow:0 10px 30px #0004; }
-    .label { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.08em; } .value { font-size:23px; font-weight:700; margin-top:5px; } .detail { color:var(--muted); margin-top:4px; min-height:20px; }
-    .ok { color:var(--good); } .warn { color:var(--warn); } .bad { color:var(--bad); } .blue { color:var(--blue); }
-    .twocol { display:grid; grid-template-columns:1.2fr .8fr; gap:12px; margin-bottom:16px; } @media(max-width:850px){.twocol{grid-template-columns:1fr}}
-    svg { width:100%; height:180px; border-radius:8px; background:#081521; } table { width:100%; border-collapse:collapse; font-size:13px; } th,td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--line); vertical-align:top; } th { color:var(--muted); }
-    code { color:#bcd8ff; } a { color:#8fc1ff; } .pill { display:inline-block; border:1px solid currentColor; border-radius:99px; padding:2px 8px; font-size:12px; }
-  </style>
-</head>
-<body><main>
-  <h1>Crypto Shadow Control Plane</h1>
-  <div class="subtitle">FreqAI × Gemini × Glassnode × Codex research governance</div>
-  <div class="banner">SHADOW ONLY · execution_authorized=false · V8_DYNAMIC_EXECUTION_POLICY 不會由此服務改動</div>
-  <section class="grid">
-    <div class="card"><div class="label">Policy</div><div id="policy" class="value">載入中</div><div id="policyDetail" class="detail"></div></div>
-    <div class="card"><div class="label">FreqAI</div><div id="freqai" class="value">載入中</div><div id="freqaiDetail" class="detail"></div></div>
-    <div class="card"><div class="label">Gemini</div><div id="gemini" class="value">載入中</div><div id="geminiDetail" class="detail"></div></div>
-    <div class="card"><div class="label">Glassnode</div><div id="glassnode" class="value">載入中</div><div id="glassnodeDetail" class="detail"></div></div>
-    <div class="card"><div class="label">Promotion Gate</div><div id="gate" class="value">載入中</div><div id="gateDetail" class="detail"></div></div>
-    <div class="card"><div class="label">Data freshness</div><div id="freshness" class="value">載入中</div><div id="freshnessDetail" class="detail"></div></div>
-  </section>
-  <section class="twocol">
-    <div class="panel"><h2>Threshold multiplier history</h2><svg id="chart" viewBox="0 0 800 180" preserveAspectRatio="none"></svg></div>
-    <div class="panel"><h2>Current policy envelope</h2><table><tbody id="envelope"></tbody></table></div>
-  </section>
-  <section class="panel"><h2>Agent / Gate events</h2><table><thead><tr><th>As of</th><th>Symbol</th><th>Decision</th><th>Reasons</th><th>Win-rate prior</th></tr></thead><tbody id="events"></tbody></table></section>
-  <p class="subtitle">來源：本機 Binance collector、FreqAI shadow signal、Glassnode 固定研究與可選 API。<br><a href="https://research.glassnode.com/btc-market-pulse-week-30-2026/" target="_blank">Glassnode BTC Market Pulse Week 30</a></p>
-</main>
-<script>
-const cls=(el,c)=>{el.className='value '+c}; const val=(x,d='—')=>x===undefined||x===null?d:x;
-async function load(){
-  const [s,p,h,g]=await Promise.all(['/api/status','/api/policy','/api/history','/api/gate'].map(u=>fetch(u).then(r=>r.json())));
-  const snap=(s.snapshots||[])[0]||{}, fq=snap.freqai||{}, m=snap.market||{}, gm=p.gemini||{}, svc=s.services||{};
-  policy.textContent=p.allow_entry?'SHADOW ALLOW':'BLOCKED'; cls(policy,p.allow_entry?'ok':'bad'); policyDetail.textContent=(p.deny_reasons||[]).join(', ')||'no deny reason';
-  freqai.textContent=fq.do_predict===1?'READY':'UNAVAILABLE'; cls(freqai,fq.do_predict===1?'ok':'bad'); freqaiDetail.textContent=`direction ${val(fq.direction)} · z ${val(fq.prediction_z)}`;
-  gemini.textContent=svc.gemini_key_present?(gm.veto?'VETO':'READY'):'KEY MISSING'; cls(gemini,svc.gemini_key_present&&!gm.veto?'ok':'bad'); geminiDetail.textContent=val(gm.provider_status);
-  glassnode.textContent=svc.glassnode_key_present?'API READY':'FIXED RESEARCH'; cls(glassnode,svc.fixed_glassnode_research_enabled?'blue':'bad'); glassnodeDetail.textContent=`${(snap.research||[]).length} research · ${(snap.glassnode_metrics||[]).length} API metrics`;
-  gate.textContent=g.passed?'PASSED':'NOT READY'; cls(gate,g.passed?'ok':'warn'); gateDetail.textContent=(g.failures||[]).slice(0,3).join(', ');
-  const age=val(m.age_seconds,null); freshness.textContent=age===null?'NO L2':`${Math.round(age)}s`; cls(freshness,age!==null&&age<=120?'ok':'bad'); freshnessDetail.textContent=`funding stale ${val(m.funding_stale,true)} · L2 stale ${val(m.orderbook_stale,true)}`;
-  envelope.innerHTML=''; const rows=[['Shadow only',p.shadow_only],['Execution authorized',p.execution_authorized],['Threshold ×',p.threshold_multiplier],['Stake ×',p.stake_multiplier],['Leverage cap',p.leverage_cap],['Expires',p.expires_at_utc]]; rows.forEach(([a,b])=>{const tr=document.createElement('tr');tr.innerHTML=`<th>${a}</th><td><code>${val(b)}</code></td>`;envelope.appendChild(tr)});
-  events.innerHTML=''; [...h].reverse().slice(0,20).forEach(x=>{const tr=document.createElement('tr'); const decision=x.allow_entry?'ALLOW':'BLOCK'; tr.innerHTML=`<td>${val(x.asof_utc)}</td><td>${val(x.symbol)}</td><td><span class="pill ${x.allow_entry?'ok':'bad'}">${decision}</span></td><td>${(x.deny_reasons||[]).join(', ')}</td><td>${val(x.estimated_win_rate_pct)}% (${val(x.win_rate_status)})</td>`;events.appendChild(tr)});
-  const values=h.slice(-60).map(x=>Number(x.threshold_multiplier||1)); const svg=document.getElementById('chart'); svg.innerHTML=''; if(values.length){const pts=values.map((v,i)=>`${i*(800/Math.max(1,values.length-1))},${170-(v-1)*320}`).join(' '); svg.innerHTML=`<line x1="0" y1="170" x2="800" y2="170" stroke="#24364a"/><line x1="0" y1="10" x2="800" y2="10" stroke="#24364a"/><polyline points="${pts}" fill="none" stroke="#6aa9ff" stroke-width="3" vector-effect="non-scaling-stroke"/>`;}
-}
-load(); setInterval(load,5000);
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>量化 Shadow 控制台</title>
+<style>
+:root{color-scheme:dark;--bg:#07111d;--panel:#0d1b2a;--line:#24364a;--text:#edf5ff;--muted:#91a5bc;--ok:#31d0aa;--warn:#f0b35a;--bad:#ff6b7a;--blue:#6aa9ff}*{box-sizing:border-box}body{margin:0;font:14px/1.45 Inter,Segoe UI,sans-serif;background:radial-gradient(circle at 10% 0,#112a43 0,var(--bg) 42%);color:var(--text)}main{max-width:1400px;margin:auto;padding:28px}h1{margin:0;font-size:28px}h2{font-size:16px;margin:0 0 14px}.sub{color:var(--muted);margin:5px 0 22px}.banner{border:1px solid var(--warn);background:#30200f;color:#ffe2b8;border-radius:10px;padding:11px 14px;margin-bottom:16px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:16px}.card,.panel{background:#0d1b2af2;border:1px solid var(--line);border-radius:12px;padding:16px}.label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.07em}.value{font-size:22px;font-weight:700;margin-top:5px}.detail{color:var(--muted);margin-top:5px}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.blue{color:var(--blue)}.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px}@media(max-width:900px){.cols{grid-template-columns:1fr}}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted)}code{color:#bcd8ff}.bar{height:9px;background:#17283a;border-radius:9px;overflow:hidden;margin-top:9px}.bar>i{display:block;height:100%;background:var(--blue)}a{color:#8fc1ff}
+</style></head><body><main>
+<h1>量化 Shadow 控制台</h1><div class="sub">FreqAI rolling-OOS · 組合 replay · 確定性 arbiter · 零 API 費用模式</div>
+<div class="banner">SHADOW ONLY · execution_authorized=false · V8_DYNAMIC_EXECUTION_POLICY=false · 永遠不自動切換 live</div>
+<section class="grid">
+<div class="card"><div class="label">目前政策</div><div id="policy" class="value">載入中</div><div id="policyD" class="detail"></div></div>
+<div class="card"><div class="label">Frozen OOS</div><div id="oos" class="value">載入中</div><div id="oosD" class="detail"></div></div>
+<div class="card"><div class="label">PF / MDD</div><div id="quality" class="value">載入中</div><div id="qualityD" class="detail"></div></div>
+<div class="card"><div class="label">三時段</div><div id="sessions" class="value">載入中</div><div id="sessionsD" class="detail"></div></div>
+<div class="card"><div class="label">故障注入</div><div id="faults" class="value">載入中</div><div id="faultsD" class="detail"></div></div>
+<div class="card"><div class="label">30 日 Shadow</div><div id="shadow" class="value">載入中</div><div id="shadowD" class="detail"></div><div class="bar"><i id="shadowBar"></i></div></div>
+</section>
+<section class="cols"><div class="panel"><h2>Promotion Gate</h2><table><tbody id="checks"></tbody></table></div><div class="panel"><h2>即時資料與代理</h2><table><tbody id="runtime"></tbody></table></div></section>
+<section class="panel"><h2>最近政策</h2><table><thead><tr><th>時間</th><th>標的</th><th>決策</th><th>拒絕原因</th><th>勝率狀態</th></tr></thead><tbody id="events"></tbody></table></section>
+<p class="sub">固定研究資料：<a href="https://research.glassnode.com/btc-market-pulse-week-30-2026/" target="_blank">Glassnode BTC Market Pulse Week 30, 2026</a></p>
+</main><script>
+const get=u=>fetch(u).then(r=>r.json()),set=(id,text,c='')=>{const e=document.getElementById(id);e.textContent=text;e.className='value '+c},fmt=n=>Number(n||0).toFixed(3),row=(a,b)=>`<tr><th>${a}</th><td><code>${b}</code></td></tr>`;
+async function load(){const [s,p,h,g,e,f,sh]=await Promise.all(['/api/status','/api/policy','/api/history','/api/gate','/api/evidence','/api/faults','/api/shadow'].map(get));const ev=e.evidence||{},port=e.portfolio||{},m=port.metrics||{},ss=port.sessions||{},snap=(s.snapshots||[])[0]||{},fq=snap.freqai||{},mk=snap.market||{},svc=s.services||{};
+set('policy',p.allow_entry?'SHADOW ALLOW':'BLOCKED',p.allow_entry?'ok':'bad');policyD.textContent=(p.deny_reasons||[]).join(', ')||'無拒絕原因';
+set('oos',ev.frozen_rolling_oos?`${ev.trades} 筆`:'未驗證',ev.frozen_rolling_oos&&ev.trades>=200?'ok':'warn');oosD.textContent=`max_open=${ev.max_open_trades||0} · observed=${ev.observed_max_concurrent_trades||0}`;
+set('quality',`PF ${fmt(ev.profit_factor)}`,ev.profit_factor>=1.5&&ev.max_drawdown_pct<=1&&ev.expectancy>0?'ok':'bad');qualityD.textContent=`MDD ${fmt(ev.max_drawdown_pct)}% · E ${fmt(ev.expectancy)} USDT/筆`;
+const keys=['asia','europe','us'],sessionOK=keys.every(k=>(ev.session_profit_factors||{})[k]>=1&&(ev.session_trade_counts||{})[k]>=20);set('sessions',sessionOK?'全部通過':'未通過',sessionOK?'ok':'bad');sessionsD.textContent=keys.map(k=>`${k} ${(ev.session_trade_counts||{})[k]||0}筆 / PF ${fmt((ev.session_profit_factors||{})[k])}`).join(' · ');
+set('faults',f.all_passed?'5 / 5 PASS':'未完成',f.all_passed?'ok':'bad');faultsD.textContent=Object.entries(f.tests||{}).map(([k,v])=>`${k}:${v.passed?'PASS':'FAIL'}`).join(' · ');
+const pct=Math.min(100,100*(sh.qualified_minutes||0)/(sh.required_minutes||43200));set('shadow',`${sh.shadow_days||0} / 30 日`,sh.passed?'ok':'warn');shadowD.textContent=`合格 ${sh.qualified_minutes||0} / ${sh.required_minutes||43200} 分鐘 · hash chain ${sh.chain_valid?'OK':'FAIL'}`;shadowBar.style.width=pct+'%';
+checks.innerHTML=Object.entries(g.checks||{}).map(([k,v])=>row(k,`<span class="${v?'ok':'bad'}">${v?'PASS':'FAIL'}</span>`)).join('');
+runtime.innerHTML=row('Advisor',svc.advisor_mode||'unknown')+row('FreqAI',`${fq.source||'unavailable'} · do_predict=${fq.do_predict||0} · z=${fmt(fq.prediction_z)}`)+row('L2 age',mk.age_seconds===undefined?'missing':Math.round(mk.age_seconds)+'s')+row('Risk fresh',String((snap.risk||{}).source_fresh===true))+row('Glassnode','固定研究啟用；付費 API 關閉')+row('Execution authorized','false');
+events.innerHTML=[...h].reverse().slice(0,20).map(x=>`<tr><td>${x.asof_utc||''}</td><td>${x.symbol||''}</td><td class="${x.allow_entry?'ok':'bad'}">${x.allow_entry?'ALLOW':'BLOCK'}</td><td>${(x.deny_reasons||[]).join(', ')}</td><td>${x.estimated_win_rate_pct||0}% / ${x.win_rate_status||''}</td></tr>`).join('');}
+load();setInterval(load,5000);
 </script></body></html>"""
 
 

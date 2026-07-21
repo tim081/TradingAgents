@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import json
@@ -103,7 +104,10 @@ def session_state(asof: datetime) -> SessionState:
 
 class BinanceLocalAdapter:
     def __init__(self, workspace: Path):
-        self.external = workspace / "user_data" / "data" / "external"
+        configured = os.getenv("SHADOW_BINANCE_DATA_DIR", "")
+        self.external = (
+            Path(configured) if configured else workspace / "user_data" / "data" / "external"
+        )
 
     def snapshot(self, symbol: str, asof: datetime) -> MarketObservation:
         current = parse_utc(asof)
@@ -173,7 +177,9 @@ class GlassnodeClient:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.api_key) and os.getenv("SHADOW_GLASSNODE_ENABLED", "false").lower() == "true"
+        return (
+            bool(self.api_key) and os.getenv("SHADOW_GLASSNODE_ENABLED", "false").lower() == "true"
+        )
 
     def fetch(self, asof: datetime) -> list[GlassnodeMetric]:
         if not self.enabled:
@@ -246,6 +252,143 @@ def load_freqai_signal(path: Path, symbol: str, asof: datetime) -> FreqAISignal:
     return signal
 
 
+def freqtrade_pair(symbol: str) -> str:
+    normalized = symbol.upper().replace("/", "").replace(":", "")
+    if normalized.endswith("USDTUSDT"):
+        normalized = normalized[:-4]
+    if not normalized.endswith("USDT"):
+        raise ValueError(f"unsupported perpetual symbol: {symbol}")
+    return f"{normalized[:-4]}/USDT:USDT"
+
+
+def _api_timestamp(value: Any) -> datetime:
+    if isinstance(value, (int, float)):
+        epoch = float(value)
+        if epoch > 10_000_000_000:
+            epoch /= 1000.0
+        return datetime.fromtimestamp(epoch, timezone.utc)
+    return parse_utc(str(value))
+
+
+class FreqtradeSignalAdapter:
+    """Read the latest analyzed FreqAI candle from the dry-run REST API."""
+
+    def __init__(self):
+        self.api_url = os.getenv("SHADOW_FREQTRADE_API_URL", "").rstrip("/")
+        self.username = os.getenv("SHADOW_FREQTRADE_API_USER", "freqtrade")
+        self.password = os.getenv("SHADOW_FREQTRADE_API_PASSWORD", "")
+        self.timeframe = os.getenv("SHADOW_FREQTRADE_TIMEFRAME", "5m")
+        self.minimum_z = max(0.0, float(os.getenv("SHADOW_FREQAI_MIN_Z", "0.75")))
+        self._token = ""
+        self._retry_after: datetime | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.api_url and self.password)
+
+    def _authenticate(self) -> str:
+        basic = base64.b64encode(f"{self.username}:{self.password}".encode()).decode("ascii")
+        request = Request(
+            f"{self.api_url}/token/login",
+            data=b"",
+            headers={"Authorization": f"Basic {basic}"},
+            method="POST",
+        )
+        with urlopen(request, timeout=5) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return str(payload["access_token"])
+
+    def _get(self, path: str, query: dict[str, Any]) -> Any:
+        if not self._token:
+            self._token = self._authenticate()
+        request = Request(
+            f"{self.api_url}{path}?{urlencode(query)}",
+            headers={"Authorization": f"Bearer {self._token}"},
+        )
+        with urlopen(request, timeout=5) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    @staticmethod
+    def _latest(payload: Any) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("pair_candles response is not an object")
+        values = payload.get("data")
+        if not isinstance(values, list) or not values:
+            raise ValueError("pair_candles response has no rows")
+        if isinstance(values[-1], dict):
+            return values[-1]
+        columns = payload.get("columns")
+        if not isinstance(columns, list) or len(columns) != len(values[-1]):
+            raise ValueError("pair_candles columns do not match row")
+        return dict(zip(columns, values[-1], strict=True))
+
+    def signal(self, symbol: str, asof: datetime) -> FreqAISignal:
+        current = parse_utc(asof)
+        if not self.enabled:
+            return FreqAISignal(symbol=symbol, asof_utc=current, source="freqtrade_api_disabled")
+        if self._retry_after is not None and current < self._retry_after:
+            return FreqAISignal(
+                symbol=symbol,
+                asof_utc=current,
+                source="freqtrade_api_error:CircuitOpen",
+            )
+        try:
+            payload = self._get(
+                "/pair_candles",
+                {
+                    "pair": freqtrade_pair(symbol),
+                    "timeframe": self.timeframe,
+                    "limit": 5,
+                },
+            )
+            row = self._latest(payload)
+            observed = _api_timestamp(row["date"])
+            age = (current - observed).total_seconds()
+            if age < 0 or age > 600:
+                return FreqAISignal(
+                    symbol=symbol,
+                    asof_utc=current,
+                    source="freqtrade_api_stale",
+                )
+            prediction = float(row.get("&-forward_return", 0.0))
+            mean = float(row.get("&-forward_return_mean", 0.0))
+            std = abs(float(row.get("&-forward_return_std", 0.0)))
+            z_score = (prediction - mean) / std if std > 0.0 else 0.0
+            if not math.isfinite(z_score):
+                z_score = 0.0
+            do_predict = 1 if float(row.get("do_predict", 0.0)) == 1.0 else 0
+            self._retry_after = None
+            if do_predict != 1 or abs(z_score) < self.minimum_z:
+                direction = Direction.FLAT
+            else:
+                direction = Direction.LONG if z_score > 0 else Direction.SHORT
+            return FreqAISignal(
+                symbol=symbol,
+                asof_utc=observed,
+                direction=direction,
+                prediction_z=max(-10.0, min(10.0, z_score)),
+                do_predict=do_predict,
+                out_of_distribution=do_predict != 1,
+                source=f"freqtrade_api:{freqtrade_pair(symbol)}",
+            )
+        except (
+            HTTPError,
+            URLError,
+            TimeoutError,
+            KeyError,
+            TypeError,
+            ValueError,
+            json.JSONDecodeError,
+        ) as error:
+            self._token = ""
+            self._retry_after = current + timedelta(seconds=15)
+            return FreqAISignal(
+                symbol=symbol,
+                asof_utc=current,
+                source=f"freqtrade_api_error:{type(error).__name__}",
+            )
+
+
 def scheduled_macro_blackout(path: Path, asof: datetime) -> bool:
     if not path.exists():
         return False
@@ -256,7 +399,9 @@ def scheduled_macro_blackout(path: Path, asof: datetime) -> bool:
             for row in rows:
                 event_time = parse_utc(row["event_time_utc"])
                 risk_weight = float(row.get("risk_weight", 0.0))
-                if risk_weight >= 0.8 and -timedelta(minutes=15) <= current - event_time <= timedelta(minutes=30):
+                if risk_weight >= 0.8 and -timedelta(
+                    minutes=15
+                ) <= current - event_time <= timedelta(minutes=30):
                     return True
     except (OSError, KeyError, TypeError, ValueError):
         return True
@@ -271,9 +416,7 @@ def load_risk_state(
     macro_path: Path | None = None,
 ) -> RiskState:
     macro_block = bool(
-        asof is not None
-        and macro_path is not None
-        and scheduled_macro_blackout(macro_path, asof)
+        asof is not None and macro_path is not None and scheduled_macro_blackout(macro_path, asof)
     )
     if not path.exists():
         return RiskState(
